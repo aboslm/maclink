@@ -136,6 +136,24 @@ and toggles the switch; it does **not** stream the desktop. Off by default.
 A browser cannot show the desktop without adding a VNC-to-WebSocket bridge;
 that is a separate project, not a setting.
 
+## Monitoring
+
+While the tunnel is up, `remote-access-monitor` samples peer state, sessions,
+listeners and byte counters every three seconds and evaluates ten named rules
+(unknown peer, unexpected session source, handshake flood, vendor heartbeat,
+DNS drift, config change…). Alerts are notified, journaled, and appended to a
+hash-chained log:
+
+```bash
+remote-access-monitor --snapshot     # current state as JSON
+remote-access-monitor --events 20    # recent alerts
+remote-access-monitor --verify-log   # detect edited or deleted events
+```
+
+Metadata only: WireGuard is encrypted, so there is no content inspection by
+design. See [`docs/monitoring.md`](docs/monitoring.md) for every rule, its
+false positives, and what it cannot see.
+
 ## Automation
 
 - the switch brings up DDNS first, then the tunnel, then the desktop server;
@@ -203,6 +221,8 @@ unlock the lock screen) at the cost of a closed-source RDP client on the Mac.
 
 - [`docs/design.md`](docs/design.md) — architecture, decisions, rejected
   alternatives, consequences. Start here.
+- [`docs/monitoring.md`](docs/monitoring.md) — every rule, what it can see,
+  and what it cannot.
 - [`docs/failure-modes.md`](docs/failure-modes.md) — the nine ways this breaks,
   how to detect each, and what remains after the fix.
 - [`docs/demo.md`](docs/demo.md) — 90-second demo shot list.

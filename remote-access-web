@@ -14,6 +14,7 @@ Run it with: remote-access web on
 
 import html
 import hmac
+import json
 import os
 import re
 import secrets
@@ -71,9 +72,46 @@ def state():
     return up, desk, addr
 
 
+def human_bps(n):
+    n = float(n or 0)
+    for unit in ("B/s", "KB/s", "MB/s", "GB/s"):
+        if n < 1024 or unit == "GB/s":
+            return f"{n:.0f} {unit}" if unit == "B/s" else f"{n:.1f} {unit}"
+        n /= 1024
+    return "?"
+
+
+def live_data():
+    snap = {}
+    try:
+        with open("/run/remote-access/monitor.json", "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+    except Exception:
+        pass
+    events = []
+    try:
+        with open("/var/log/remote-access/events.jsonl", "r", encoding="utf-8") as fh:
+            for line in fh.read().splitlines()[-4:]:
+                ev = json.loads(line)
+                events.append(f"{ev['ts'][11:19]}  {ev['rule']:<5} {ev['msg']}")
+    except Exception:
+        pass
+    rates = snap.get("rates", {})
+    alerts = snap.get("alerts", [])
+    alert_txt = ", ".join(sorted({a["rule"] for a in alerts})) if alerts else "no alerts"
+    return (
+        human_bps(rates.get("rx_bps")),
+        human_bps(rates.get("tx_bps")),
+        str(len(snap.get("sessions", []))),
+        alert_txt,
+        "\n".join(events) if events else "no events yet",
+    )
+
+
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="4">
 <title>Remote Access</title>
 <style>
 :root{{color-scheme:dark}}
@@ -105,6 +143,13 @@ footer{{margin-top:18px;font-size:12px;color:#666}}
     <input type="hidden" name="t" value="{token}">
     <button type="submit">{action}</button>
   </form>
+  <h2>Live</h2>
+  <dl>
+    <dt>Throughput</dt><dd>{rx} down / {tx} up</dd>
+    <dt>Sessions</dt><dd>{sessions}</dd>
+    <dt>Monitor</dt><dd>{alerts}</dd>
+  </dl>
+  <pre>{events}</pre>
   <footer>Desktop: connect RustDesk to fd42::1. Panel reachable only over the tunnel.</footer>
 </div></body></html>
 """
@@ -143,6 +188,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._token_ok(token):
             return self._send(401, b"unauthorised", "text/plain")
         up, desk, addr = state()
+        rx, tx, sessions, alerts, events = live_data()
         page = PAGE.format(
             colour="#2ecc71" if up else "#777",
             label="ON" if up else "OFF",
@@ -153,6 +199,11 @@ class Handler(BaseHTTPRequestHandler):
             btnbg="#c0392b" if up else "#2ecc71",
             btnfg="#fff",
             token=html.escape(token),
+            rx=rx,
+            tx=tx,
+            sessions=sessions,
+            alerts=html.escape(alerts),
+            events=html.escape(events),
         )
         self._send(200, page.encode())
 

@@ -6,6 +6,7 @@ action shells out to the same scripts the terminal uses, so there is exactly
 one implementation of the state machine.
 """
 
+import json
 import os
 import re
 import shutil
@@ -160,15 +161,17 @@ class App(Gtk.Window):
 
         # --- actions -------------------------------------------------------
         actions = Gtk.Box(spacing=8)
-        self.pair_btn = Gtk.Button(label="Pair a Mac\u2026")
+        self.pair_btn = Gtk.Button(label="Pair\u2026")
         self.pair_btn.connect("clicked", self.on_pair)
         self.ddns_btn = Gtk.Button(label="DNS\u2026")
         self.ddns_btn.connect("clicked", self.on_ddns)
         self.verify_btn = Gtk.Button(label="Check")
         self.verify_btn.connect("clicked", self.on_verify)
-        self.web_btn = Gtk.Button(label="Browser panel")
+        self.web_btn = Gtk.Button(label="Panel")
         self.web_btn.connect("clicked", self.on_web)
-        for b in (self.pair_btn, self.ddns_btn, self.verify_btn, self.web_btn):
+        self.mon_btn = Gtk.Button(label="Monitor")
+        self.mon_btn.connect("clicked", self.on_monitor)
+        for b in (self.pair_btn, self.ddns_btn, self.verify_btn, self.web_btn, self.mon_btn):
             actions.pack_start(b, True, True, 0)
         outer.pack_start(actions, False, False, 0)
 
@@ -257,6 +260,70 @@ class App(Gtk.Window):
             rc, out = run([RA, "web", "on"], 60)
             self.write_log(out or f"exit {rc}")
         self.refresh()
+
+    def on_monitor(self, _):
+        mon = shutil.which("remote-access-monitor") or "/usr/local/bin/remote-access-monitor"
+        dlg = Gtk.Dialog(title="Live monitor", transient_for=self, modal=True)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(620, 420)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+
+        header = Gtk.Label(xalign=0)
+        header.set_line_wrap(True)
+        box.pack_start(header, False, False, 0)
+
+        view = Gtk.TextView()
+        view.set_monospace(True)
+        view.set_editable(False)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sw = Gtk.ScrolledWindow()
+        sw.add(view)
+        box.pack_start(sw, True, True, 0)
+
+        note = Gtk.Label(xalign=0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("dim-label")
+        note.set_text(
+            "Metadata only: peers, handshakes, byte counters, sessions and "
+            "listeners. No content is captured. Log: /var/log/remote-access/events.jsonl"
+        )
+        box.pack_start(note, False, False, 0)
+
+        state = {"id": None}
+
+        def refresh():
+            rc, out = run([mon, "--snapshot"], timeout=10)
+            try:
+                snap = json.loads(out)
+            except Exception:
+                snap = {}
+            rates = snap.get("rates", {})
+            alerts = snap.get("alerts", [])
+            head = (
+                f"tunnel: {'up' if snap.get('tunnel', {}).get('up') else 'down'}"
+                f"    throughput: {rates.get('rx_bps', 0):.0f} B/s down,"
+                f" {rates.get('tx_bps', 0):.0f} B/s up"
+                f"    sessions: {len(snap.get('sessions', []))}"
+            )
+            header.set_text(head)
+            _, events = run([mon, "--events", "15"], timeout=10)
+            buf = view.get_buffer()
+            if alerts:
+                lines = [f"ALERT {a['rule']}: {a['msg']}" for a in alerts]
+                buf.set_text("\n".join(lines) + "\n\n" + events)
+            else:
+                buf.set_text("no active alerts\n\n" + events)
+            return True
+
+        state["id"] = GLib.timeout_add(2000, refresh)
+        refresh()
+        dlg.show_all()
+        dlg.run()
+        if state["id"]:
+            GLib.source_remove(state["id"])
+        dlg.destroy()
 
     def on_verify(self, _):
         self.set_busy(True, "\u2026")

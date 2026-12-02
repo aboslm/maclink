@@ -35,10 +35,12 @@ rm -f /etc/systemd/system/remote-access-ddns.service \
       /usr/local/bin/remote-access-watch \
       /usr/local/bin/remote-access-health \
       /usr/local/bin/remote-access-web \
+      /usr/local/bin/remote-access-monitor \
       /usr/local/bin/remote-access-gui \
       /usr/local/bin/remote-access-verify \
       /etc/systemd/system/remote-access-health.service \
       /etc/systemd/system/remote-access-health.timer \
+      /etc/systemd/system/remote-access-monitor.service \
       /usr/lib/systemd/user/remote-access-web.service
 systemctl daemon-reload
 

@@ -15,7 +15,7 @@
 
 set -uo pipefail
 
-VERSION=0.2.0
+VERSION=0.3.0
 
 WG_IF=${WG_IF:-wg0}
 WG_PORT=${WG_PORT:-51820}
@@ -84,6 +84,7 @@ cmd_on() {
   # RustDesk: the system unit covers unattended access; on Wayland a session
   # instance does the actual screen capture, so make sure one exists.
   systemctl start "$RD_UNIT" >/dev/null 2>&1 || true
+  systemctl start remote-access-monitor.service >/dev/null 2>&1 || true
   systemctl --user start rustdesk >/dev/null 2>&1 || true
   systemctl --user is-enabled --quiet remote-access-web.service 2>/dev/null &&
     systemctl --user start remote-access-web.service >/dev/null 2>&1 || true
@@ -108,6 +109,7 @@ cmd_on() {
 
 cmd_off() {
   systemctl --user stop remote-access-web.service >/dev/null 2>&1 || true
+  systemctl stop remote-access-monitor.service >/dev/null 2>&1 || true
   systemctl --user stop rustdesk >/dev/null 2>&1 || true
   systemctl stop "$RD_UNIT" >/dev/null 2>&1 || true
   pkill -x rustdesk >/dev/null 2>&1 || true

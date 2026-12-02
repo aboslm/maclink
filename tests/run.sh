@@ -50,6 +50,8 @@ check "help exits 0 and shows usage" 'toggle' -- ./remote-access help
 check "status runs unprivileged" 'tunnel|rustdesk' -- ./remote-access status
 check "version is reported" '^remote-access [0-9]+\.[0-9]+\.[0-9]+' -- ./remote-access version
 check "web panel reports its state" 'web panel: (on|off)' -- ./remote-access web
+check "monitor self-test passes" 'self-test: rules ok' -- ./remote-access-monitor --self-test
+check "monitor log verifies" 'ok:' -- ./remote-access-monitor --verify-log
 expect_fail "unknown command exits non-zero" 'unknown command' -- ./remote-access nonsense
 expect_fail "install.sh rejects unknown flags" 'unknown option' -- ./install.sh --nope
 check "install.sh --help works" 'sudo \./install\.sh' -- ./install.sh --help

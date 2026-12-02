@@ -41,6 +41,17 @@ be unreachable except from the paired device:
 It is **off by default**, and the tunnel being down is enough to stop it: the
 process refuses to start if `wg0` is not active.
 
+## Monitoring
+
+The monitor reads metadata only: peer keys, endpoints, handshake times, byte
+counters, sessions and listeners. It never captures packets and never sends
+anything off the machine. Alerts are rule-based and carry the numbers that
+fired them; there is no model and no scoring.
+
+The event log is hash-chained, so deleting or editing an event breaks
+`remote-access-monitor --verify-log`. That makes partial tampering detectable;
+it does not make the log unforgeable against root.
+
 ## Design decisions worth knowing
 
 - Exactly one inbound port: UDP 51820. Nothing listens when the tunnel is off.

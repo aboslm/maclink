@@ -3,6 +3,31 @@
 All notable changes to this project. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [0.3.0] — 2026-12-02
+
+### Added
+
+- `remote-access-monitor` — metadata-only monitoring for the tunnel.
+  Ten named rules (unknown peer, unexpected session source, extra session,
+  unexpected listener, vendor heartbeat, handshake flood, counters advancing
+  while down, DNS drift, config change), each with the numbers that fired it.
+- Hash-chained event log (`/var/log/remote-access/events.jsonl`) with
+  `--verify-log`, so partial tampering is detectable.
+- `--snapshot`, `--events`, `--self-test`; the self-test exercises the rules
+  and proves that an edited line breaks the chain.
+- GUI **Monitor** dialog: live throughput, session count, active alerts, last
+  events.
+- Browser panel shows throughput, sessions, alerts and recent events.
+- File browser panel and monitor are started and stopped with the switch.
+
+### Notes
+
+- No content inspection. WireGuard is encrypted; the monitor sees metadata and
+  says so.
+- Alerts do not block traffic. Blocking is a deliberate non-goal: a false
+  positive that drops the tunnel is worse than a warning.
+- Three-second sampling: sub-three-second bursts can be missed.
+
 ## [0.2.0] — 2026-12-02
 
 ### Added

@@ -225,6 +225,7 @@ install -m 755 "$SRC_DIR/ddns-update"    /usr/local/bin/ddns-update
 install -m 755 "$SRC_DIR/remote-access-watch" /usr/local/bin/remote-access-watch
 install -m 755 "$SRC_DIR/remote-access-health" /usr/local/bin/remote-access-health
 install -m 755 "$SRC_DIR/remote-access-web"   /usr/local/bin/remote-access-web
+install -m 755 "$SRC_DIR/remote-access-monitor" /usr/local/bin/remote-access-monitor
 install -m 755 "$SRC_DIR/app/remote-access-gui" /usr/local/bin/remote-access-gui
 install -m 755 "$SRC_DIR/verify.sh"      /usr/local/bin/remote-access-verify
 install -d -m 755 /usr/lib/systemd/user
@@ -253,10 +254,13 @@ sed "s/@USER@/${TARGET_USER}/g" "$SRC_DIR/remote-access-watch.service" \
   >/etc/systemd/system/remote-access-watch.service
 sed "s/@USER@/${TARGET_USER}/g" "$SRC_DIR/remote-access-health.service" \
   >/etc/systemd/system/remote-access-health.service
+sed "s/@USER@/${TARGET_USER}/g" "$SRC_DIR/remote-access-monitor.service" \
+  >/etc/systemd/system/remote-access-monitor.service
 install -m 644 "$SRC_DIR/remote-access-watch.timer" /etc/systemd/system/remote-access-watch.timer
 install -m 644 "$SRC_DIR/remote-access-health.timer" /etc/systemd/system/remote-access-health.timer
 chmod 644 /etc/systemd/system/remote-access-watch.service \
-          /etc/systemd/system/remote-access-health.service
+          /etc/systemd/system/remote-access-health.service \
+          /etc/systemd/system/remote-access-monitor.service
 systemctl daemon-reload
 systemctl enable --now remote-access-ddns.timer >/dev/null
 systemctl enable --now remote-access-watch.timer >/dev/null

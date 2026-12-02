@@ -5,7 +5,8 @@ polkit.addRule(function (action, subject) {
     var allowed = [
         "wg-quick@wg0.service",
         "rustdesk.service",
-        "remote-access-ddns.service"
+        "remote-access-ddns.service",
+        "remote-access-monitor.service"
     ];
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
         allowed.indexOf(action.lookup("unit")) >= 0 &&
