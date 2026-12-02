@@ -3,6 +3,26 @@
 All notable changes to this project. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [0.2.0] — 2026-12-02
+
+### Added
+
+- `app/remote-access-gui` — a single-window GTK3 app: live state, one switch,
+  pairing block with copy, DNS settings, verifier output, browser-panel toggle.
+  The desktop entry now launches it.
+- `remote-access-web` — optional status/control panel. Binds to the tunnel
+  address only, answers only the paired client, requires a token, and renders
+  status rather than streaming the desktop. Enabled with `remote-access web on`.
+- `remote-access-health` + a daily timer — runs the verifier and raises a
+  critical notification when an invariant drifts.
+- CI now also lints the health and web components.
+
+### Changed
+
+- `remote-access help` is generated from the script header, so it cannot drift
+  from the documented commands.
+- Installer installs the app, the web panel, the health check and the user unit.
+
 ## [0.1.0] — 2026-11-13
 
 First working version. Built and used on CachyOS (Arch-based) with KDE

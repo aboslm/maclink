@@ -43,7 +43,7 @@ for arg in "$@"; do
     --binary)        RD_MODE=bin ;;
     --skip-rustdesk) RD_MODE=skip ;;
     --allow-sleep)   ALLOW_SLEEP=1 ;;
-    -h|--help)       sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)       awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 0 ;;
     *)               die "unknown option: $arg" ;;
   esac
 done
@@ -66,7 +66,7 @@ if [[ -n $(find /var/lib/pacman/sync -maxdepth 1 -name '*.db' -mtime +7 -print -
 fi
 
 say "Packages"
-pacman -S --needed --noconfirm wireguard-tools ufw libnotify curl
+pacman -S --needed --noconfirm wireguard-tools ufw libnotify curl python-gobject gtk3
 command -v nsupdate >/dev/null || warn "nsupdate not found; RFC2136 DDNS will not work (optional)"
 
 say "RustDesk"
@@ -223,7 +223,12 @@ install -d -m 755 /etc/remote-access /var/lib/remote-access
 install -m 755 "$SRC_DIR/remote-access"  /usr/local/bin/remote-access
 install -m 755 "$SRC_DIR/ddns-update"    /usr/local/bin/ddns-update
 install -m 755 "$SRC_DIR/remote-access-watch" /usr/local/bin/remote-access-watch
+install -m 755 "$SRC_DIR/remote-access-health" /usr/local/bin/remote-access-health
+install -m 755 "$SRC_DIR/remote-access-web"   /usr/local/bin/remote-access-web
+install -m 755 "$SRC_DIR/app/remote-access-gui" /usr/local/bin/remote-access-gui
 install -m 755 "$SRC_DIR/verify.sh"      /usr/local/bin/remote-access-verify
+install -d -m 755 /usr/lib/systemd/user
+install -m 644 "$SRC_DIR/remote-access-web.service" /usr/lib/systemd/user/remote-access-web.service
 install -m 600 "$SRC_DIR/ddns.conf.example" /etc/remote-access/ddns.conf.example
 
 say "Polkit rule (toggle without a password)"
@@ -246,11 +251,16 @@ install -m 644 "$SRC_DIR/remote-access-ddns.service" /etc/systemd/system/remote-
 install -m 644 "$SRC_DIR/remote-access-ddns.timer"   /etc/systemd/system/remote-access-ddns.timer
 sed "s/@USER@/${TARGET_USER}/g" "$SRC_DIR/remote-access-watch.service" \
   >/etc/systemd/system/remote-access-watch.service
+sed "s/@USER@/${TARGET_USER}/g" "$SRC_DIR/remote-access-health.service" \
+  >/etc/systemd/system/remote-access-health.service
 install -m 644 "$SRC_DIR/remote-access-watch.timer" /etc/systemd/system/remote-access-watch.timer
-chmod 644 /etc/systemd/system/remote-access-watch.service
+install -m 644 "$SRC_DIR/remote-access-health.timer" /etc/systemd/system/remote-access-health.timer
+chmod 644 /etc/systemd/system/remote-access-watch.service \
+          /etc/systemd/system/remote-access-health.service
 systemctl daemon-reload
 systemctl enable --now remote-access-ddns.timer >/dev/null
 systemctl enable --now remote-access-watch.timer >/dev/null
+systemctl enable --now remote-access-health.timer >/dev/null
 
 say "Firewall (allowlist only)"
 ufw status numbered >/root/ufw-before-remote-access.txt 2>/dev/null || true

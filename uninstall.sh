@@ -18,6 +18,12 @@ echo "==> stopping"
 systemctl stop "wg-quick@${WG_IF}.service" rustdesk.service 2>/dev/null || true
 systemctl disable --now remote-access-ddns.timer 2>/dev/null || true
 systemctl disable --now remote-access-watch.timer 2>/dev/null || true
+systemctl disable --now remote-access-health.timer 2>/dev/null || true
+if [[ -n ${TARGET_USER:-} ]]; then
+  runuser -u "$TARGET_USER" -- env \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$TARGET_USER")/bus" \
+    systemctl --user disable --now remote-access-web.service 2>/dev/null || true
+fi
 
 echo "==> removing units and scripts"
 rm -f /etc/systemd/system/remote-access-ddns.service \
@@ -27,7 +33,13 @@ rm -f /etc/systemd/system/remote-access-ddns.service \
       /usr/local/bin/remote-access \
       /usr/local/bin/ddns-update \
       /usr/local/bin/remote-access-watch \
-      /usr/local/bin/remote-access-verify
+      /usr/local/bin/remote-access-health \
+      /usr/local/bin/remote-access-web \
+      /usr/local/bin/remote-access-gui \
+      /usr/local/bin/remote-access-verify \
+      /etc/systemd/system/remote-access-health.service \
+      /etc/systemd/system/remote-access-health.timer \
+      /usr/lib/systemd/user/remote-access-web.service
 systemctl daemon-reload
 
 echo "==> removing rules and config"

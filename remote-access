@@ -8,13 +8,14 @@
 #   remote-access status    show what is actually running
 #   remote-access peer KEY  set/replace the Mac's WireGuard public key
 #   remote-access ddns      publish the current IPv6 address now
+#   remote-access web on|off  browser panel, reachable only over the tunnel
 #
 # Runs as your normal user. Root actions go through polkit (installed by
 # install.sh), so no password prompt and no sudo.
 
 set -uo pipefail
 
-VERSION=0.1.0
+VERSION=0.2.0
 
 WG_IF=${WG_IF:-wg0}
 WG_PORT=${WG_PORT:-51820}
@@ -84,6 +85,8 @@ cmd_on() {
   # instance does the actual screen capture, so make sure one exists.
   systemctl start "$RD_UNIT" >/dev/null 2>&1 || true
   systemctl --user start rustdesk >/dev/null 2>&1 || true
+  systemctl --user is-enabled --quiet remote-access-web.service 2>/dev/null &&
+    systemctl --user start remote-access-web.service >/dev/null 2>&1 || true
   if ! rd_running; then
     if command -v rustdesk >/dev/null 2>&1; then
       setsid rustdesk >/dev/null 2>&1 &
@@ -104,6 +107,7 @@ cmd_on() {
 }
 
 cmd_off() {
+  systemctl --user stop remote-access-web.service >/dev/null 2>&1 || true
   systemctl --user stop rustdesk >/dev/null 2>&1 || true
   systemctl stop "$RD_UNIT" >/dev/null 2>&1 || true
   pkill -x rustdesk >/dev/null 2>&1 || true
@@ -190,6 +194,46 @@ cmd_peer() {
 
 cmd_ddns() { systemctl start "$DDNS_UNIT" >/dev/null 2>&1 && info "DDNS update requested." || fail "could not start ${DDNS_UNIT}"; }
 
+web_url() {
+  local token_file=${XDG_CONFIG_HOME:-$HOME/.config}/remote-access/web.token
+  local token=""
+  [[ -r $token_file ]] && token=$(cat "$token_file")
+  printf 'http://[fd42::1]:8080/?t=%s' "${token:-<start the panel first>}"
+}
+
+cmd_web() {
+  local action=${1:-status}
+  local unit=remote-access-web.service
+  case $action in
+    on)
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      if ! systemctl --user enable --now "$unit" >/dev/null 2>&1; then
+        fail "could not start ${unit} (is it installed?)"
+        return 1
+      fi
+      sleep 1
+      if systemctl --user is-active --quiet "$unit"; then
+        info "Web panel ON — open this on the paired device:"
+        info "  $(web_url)"
+      else
+        fail "panel did not stay up; the tunnel may be down"
+        return 1
+      fi
+      ;;
+    off)
+      systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
+      info "Web panel OFF."
+      ;;
+    *)
+      if systemctl --user is-active --quiet "$unit"; then
+        printf 'web panel: on\nurl: %s\n' "$(web_url)"
+      else
+        printf 'web panel: off\n'
+      fi
+      ;;
+  esac
+}
+
 case "${1:-}" in
   on)     cmd_on ;;
   off)    cmd_off ;;
@@ -197,9 +241,10 @@ case "${1:-}" in
   status) cmd_status ;;
   peer)   shift; cmd_peer "${1:-}" ;;
   ddns)   cmd_ddns ;;
+  web)    shift; cmd_web "${1:-status}" ;;
   version|--version) printf 'remote-access %s\n' "$VERSION" ;;
   ""|help|-h|--help)
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"
     ;;
   *) fail "unknown command: $1 (try: on, off, toggle, status)"; exit 2 ;;
 esac

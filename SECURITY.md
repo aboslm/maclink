@@ -26,6 +26,21 @@ Open a private security advisory on this repository
 Include: affected file, distro/version, and a minimal reproduction. Do not
 include your private keys or public IP addresses.
 
+## Browser panel
+
+`remote-access web on` starts an optional status/control page. It is built to
+be unreachable except from the paired device:
+
+- it binds to `fd42::1` only, so the LAN and the internet have no route to it
+- it rejects any client address other than the paired one
+- every request requires a token from `~/.config/remote-access/web.token`
+  (mode 600, generated on first start)
+- it only renders status and toggles the switch: no file access, no uploads,
+  no shell, no desktop streaming
+
+It is **off by default**, and the tunnel being down is enough to stop it: the
+process refuses to start if `wg0` is not active.
+
 ## Design decisions worth knowing
 
 - Exactly one inbound port: UDP 51820. Nothing listens when the tunnel is off.

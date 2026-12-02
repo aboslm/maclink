@@ -105,6 +105,46 @@ Allow **UDP 51820 inbound** to any LAN host. Scope it to the prefix, not a
 single address, or it breaks the next time the prefix rotates. No other
 inbound rule, no port forwards.
 
+## The app
+
+The KDE menu entry opens a single-window GTK app (`app/remote-access-gui`):
+
+- live state: tunnel, address, public IPv6, DNS record, desktop server
+- one big on/off switch
+- **Pair a Mac…** — shows the exact WireGuard block to paste, with a copy button
+- **DNS…** — provider, domain and token, written to `/etc/remote-access/ddns.conf`
+- **Check** — runs the verifier and shows the report in the window
+- **Browser panel** — starts the web panel described below
+
+It shells out to the same CLI, so there is one implementation of the state
+machine. No root needed to launch it; privileged actions go through polkit.
+
+## Browser panel (optional)
+
+A status/control page you can open in Safari on the Mac:
+
+```bash
+remote-access web on     # prints the URL, e.g. http://[fd42::1]:8080/?t=...
+remote-access web off
+```
+
+Design constraints, all deliberate: it binds to `fd42::1` only (so the LAN and
+the internet cannot reach it), answers only the paired client address, and
+requires a token from `~/.config/remote-access/web.token`. It renders status
+and toggles the switch; it does **not** stream the desktop. Off by default.
+
+A browser cannot show the desktop without adding a VNC-to-WebSocket bridge;
+that is a separate project, not a setting.
+
+## Automation
+
+- the switch brings up DDNS first, then the tunnel, then the desktop server;
+  `off` reverses it and verifies the port is gone
+- `remote-access-ddns.timer` keeps the AAAA record current (5 min)
+- `remote-access-watch.timer` notifies on a new handshake after a gap (1 min)
+- `remote-access-health.timer` runs the verifier daily and raises a
+  critical notification if reality drifted from the design
+
 ## Daily use
 
 ```bash
@@ -207,6 +247,10 @@ Covers argument handling, failure paths, the verifier, and static hygiene
 /usr/local/bin/ddns-update                  the publisher
 /usr/local/bin/remote-access-verify         the drift checker
 /usr/local/bin/remote-access-watch         connection alerts
+/usr/local/bin/remote-access-health        daily drift check
+/usr/local/bin/remote-access-gui           the single-window app
+/usr/local/bin/remote-access-web           browser panel (opt-in)
+~/.config/remote-access/web.token          panel token (mode 600)
 ~/.local/share/applications/remote-access.desktop
 mac/wg0-mac.conf                            profile for the Mac
 ```
