@@ -16,7 +16,7 @@ such as `mypc`), then:
 sudo tee /etc/remote-access/ddns.conf >/dev/null <<'EOF'
 PROVIDER=duckdns
 DOMAIN=mypc
-TOKEN=paste-the-token-here
+TOKEN=<your-duckdns-token>
 EOF
 sudo chmod 600 /etc/remote-access/ddns.conf
 sudo systemctl start remote-access-ddns.service
