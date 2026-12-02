@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily check that remote access still matches its design
+After=remote-access-ddns.timer
+
+[Service]
+Type=oneshot
+Environment=TARGET_USER=@USER@
+ExecStart=/usr/local/bin/remote-access-health

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#
+# remote-access-health — run the verifier and complain if reality drifted.
+# Intended for a daily timer. Exits 0 either way; a failure is reported, not
+# propagated, so the timer does not enter a failed state.
+
+set -uo pipefail
+
+TARGET_USER=${TARGET_USER:-}
+VERIFY=${VERIFY:-/usr/local/bin/remote-access-verify}
+
+[[ -x $VERIFY ]] || exit 0
+
+out=$("$VERIFY" 2>&1)
+rc=$?
+
+if [[ $rc -eq 0 ]]; then
+  exit 0
+fi
+
+clean=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g')
+fails=$(printf '%s\n' "$clean" | grep -E '^ +FAIL' | head -5)
+logger -t remote-access "health check failed: ${fails:-see remote-access-verify}"
+
+if [[ -n $TARGET_USER ]]; then
+  uid=$(id -u "$TARGET_USER" 2>/dev/null || true)
+  if [[ -n ${uid:-} && -S /run/user/$uid/bus ]]; then
+    runuser -u "$TARGET_USER" -- env \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      notify-send -a "Remote Access" -u critical -i dialog-warning \
+      "Remote access needs attention" \
+      "${fails:-remote-access-verify reports a failure}" >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0
