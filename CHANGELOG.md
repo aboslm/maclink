@@ -94,4 +94,3 @@ Plasma 6 on Wayland; client on macOS.
   succeed, leaving the host without a desktop server.
 - Mirror 404s caused by a stale package database are now detected up front.
 
-[0.1.0]: https://github.com/OWNER/maclink/releases/tag/v0.1.0

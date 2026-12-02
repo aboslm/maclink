@@ -1,7 +1,5 @@
 # Remote Access
 
-[![ci](https://github.com/OWNER/maclink/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/maclink/actions/workflows/ci.yml)
-
 Switch on your PC from the Mac, over a WireGuard tunnel that exists only
 while you're using it.
 
@@ -17,6 +15,24 @@ while you're using it.
   everything else here is bash you can read.
 - **Allowlist inside the tunnel** — only your Mac's tunnel address can reach
   RustDesk, even if someone else somehow got onto the tunnel.
+
+## Using this as a template
+
+Nothing machine-specific is committed. At install time the script derives
+your username, generates the keys, writes the tunnel config, and prompts for
+the client's public key. Clone it and run `sudo ./install.sh`.
+
+The only placeholders in the repository, all of them examples:
+
+| Placeholder | Where | Replace with |
+|---|---|---|
+| `mypc` | `NEXT-STEPS.md`, `ddns.conf.example` | your DuckDNS subdomain |
+| `your-ddns-name` | README | your DDNS hostname |
+| `pc.example.com` | `ddns.conf.example` | your own DNS record |
+| `2001:db8::1` | docs | the documentation prefix, never a real address |
+
+CI runs `shellcheck` and the test suite on every push
+(`.github/workflows/ci.yml`).
 
 ## Requirements
 
