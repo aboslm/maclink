@@ -1,0 +1,8 @@
+[Unit]
+Description=Publish the current IPv6 address for the WireGuard tunnel
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ddns-update

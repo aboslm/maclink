@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+#
+# ddns-update — publish this machine's current global IPv6 address.
+#
+# Your ISP rotates the delegated prefix (cc6d:6800 -> cc0d:bb00 was observed
+# mid-session), so the WireGuard Endpoint on the Mac has to follow a DNS name
+# instead of a literal address.
+#
+# Config: /etc/remote-access/ddns.conf   (root, mode 600)
+# Cache:  /var/lib/remote-access/ddns.last
+#
+# Exits 0 without doing anything if the address has not changed, so it is
+# cheap to run from a 5-minute timer.
+
+set -uo pipefail
+
+CONF=${DDNS_CONF:-/etc/remote-access/ddns.conf}
+STATE=${DDNS_STATE:-/var/lib/remote-access/ddns.last}
+FORCE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  esac
+done
+
+log() { logger -t remote-access -- "$*" 2>/dev/null || true; printf '%s\n' "$*" >&2; }
+die() { log "ddns: $*"; exit 1; }
+
+[[ -r $CONF ]] || die "no readable $CONF (run install.sh)"
+# shellcheck disable=SC1091
+. "$CONF"
+
+PROVIDER=${PROVIDER:-}
+[[ -n $PROVIDER ]] || die "PROVIDER is not set in $CONF"
+
+# Ask the kernel which source address it would use for the outside world.
+# This picks the global address on the WAN interface, never the tunnel (fd42::).
+get_addr() {
+  local a
+  a=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p')
+  if [[ -z $a ]]; then
+    a=$(ip -6 addr show scope global 2>/dev/null |
+      sed -n 's/^ *inet6 \([^/]*\)\/.*/\1/p' |
+      grep -Ev '^(fd|fe80)' | head -n1)
+  fi
+  printf '%s' "$a"
+}
+
+ADDR=$(get_addr)
+[[ -n $ADDR ]] || die "no global IPv6 address on this host"
+
+LAST=""
+[[ -r $STATE ]] && LAST=$(cat "$STATE" 2>/dev/null || true)
+
+if [[ $FORCE -eq 0 && -n $LAST && $ADDR == "$LAST" ]]; then
+  exit 0
+fi
+
+duckdns() {
+  local url out
+  [[ -n ${DOMAIN:-} && -n ${TOKEN:-} ]] || die "duckdns: DOMAIN and TOKEN are required"
+  url="https://www.duckdns.org/update?domains=${DOMAIN}&token=${TOKEN}&ipv6=${ADDR}&ip="
+  out=$(curl -fsS --max-time 20 "$url") || die "duckdns: request failed"
+  [[ $out == OK ]] || die "duckdns: server said '${out}'"
+}
+
+cloudflare() {
+  [[ -n ${CF_TOKEN:-} && -n ${CF_ZONE_ID:-} && -n ${CF_RECORD:-} ]] ||
+    die "cloudflare: CF_TOKEN, CF_ZONE_ID and CF_RECORD are required"
+  python3 - "$ADDR" "$CF_ZONE_ID" "$CF_TOKEN" "$CF_RECORD" <<'PY' || die "cloudflare: update failed"
+import json, sys, urllib.request, urllib.error
+
+addr, zone, token, name = sys.argv[1:5]
+api = "https://api.cloudflare.com/client/v4"
+hdr = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+def call(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(api + path, data=data, headers=hdr, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        print(e.read().decode(errors="replace"), file=sys.stderr)
+        raise
+
+res = call("GET", f"/zones/{zone}/dns_records?type=AAAA&name={name}")
+if not res.get("success"):
+    raise SystemExit("lookup failed")
+records = res.get("result", [])
+if not records:
+    call("POST", f"/zones/{zone}/dns_records",
+         {"type": "AAAA", "name": name, "content": addr, "ttl": 60, "proxied": False})
+else:
+    rid = records[0]["id"]
+    if records[0]["content"] != addr:
+        call("PATCH", f"/zones/{zone}/dns_records/{rid}",
+             {"type": "AAAA", "name": name, "content": addr, "ttl": 60, "proxied": False})
+PY
+}
+
+rfc2136() {
+  local f
+  [[ -n ${DNS_SERVER:-} && -n ${ZONE:-} && -n ${RECORD:-} && -n ${TSIG_KEY:-} ]] ||
+    die "rfc2136: DNS_SERVER, ZONE, RECORD and TSIG_KEY are required"
+  command -v nsupdate >/dev/null 2>&1 || die "rfc2136: nsupdate not found (install bind)"
+  f=$(mktemp)
+  {
+    printf 'server %s\n' "$DNS_SERVER"
+    printf 'zone %s\n' "$ZONE"
+    printf 'update delete %s AAAA\n' "$RECORD"
+    printf 'update add %s 60 AAAA %s\n' "$RECORD" "$ADDR"
+    printf 'send\n'
+  } >"$f"
+  if ! nsupdate -k "$TSIG_KEY" "$f"; then
+    rm -f "$f"
+    die "rfc2136: nsupdate failed"
+  fi
+  rm -f "$f"
+}
+
+case "$PROVIDER" in
+  duckdns)    duckdns ;;
+  cloudflare) cloudflare ;;
+  rfc2136)    rfc2136 ;;
+  *)          die "unknown PROVIDER '${PROVIDER}'" ;;
+esac
+
+install -d -m 755 "$(dirname "$STATE")" 2>/dev/null || true
+printf '%s\n' "$ADDR" >"$STATE" 2>/dev/null || true
+log "ddns: published ${ADDR} via ${PROVIDER}"
+exit 0

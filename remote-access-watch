@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#
+# remote-access-watch — say something when someone new connects.
+#
+# Polls the WireGuard handshake counter. A handshake happens every ~2 minutes
+# while a peer is active, so this only reports when traffic resumes after a
+# gap (default 5 min), which is what "someone connected" actually looks like.
+
+set -uo pipefail
+
+WG_IF=${WG_IF:-wg0}
+GAP=${GAP:-300}
+STATE=/var/lib/remote-access/handshake.last
+TARGET_USER=${TARGET_USER:-}
+
+systemctl is-active --quiet "wg-quick@${WG_IF}.service" || exit 0
+
+now=$(wg show "$WG_IF" latest-handshakes 2>/dev/null | awk '$2 ~ /^[0-9]+$/ {print $2}' | sort -n | tail -1)
+[[ -n ${now:-} && $now -gt 0 ]] || exit 0
+
+install -d -m 755 "${STATE%/*}" 2>/dev/null || true
+last=0
+[[ -r $STATE ]] && last=$(cat "$STATE" 2>/dev/null || echo 0)
+[[ $last =~ ^[0-9]+$ ]] || last=0
+
+# first ever run: record and stay quiet
+if [[ $last -eq 0 ]]; then
+  printf '%s\n' "$now" >"$STATE" 2>/dev/null || true
+  exit 0
+fi
+
+printf '%s\n' "$now" >"$STATE" 2>/dev/null || true
+
+# still mid-session, not a new connection
+[[ $((now - last)) -le $GAP ]] && exit 0
+
+peer=$(wg show "$WG_IF" latest-handshakes 2>/dev/null | awk -v t="$now" '$2 == t {print $1; exit}')
+logger -t remote-access "new handshake from ${peer:-unknown} (gap $((now - last))s)"
+
+if [[ -n $TARGET_USER ]]; then
+  uid=$(id -u "$TARGET_USER" 2>/dev/null || true)
+  if [[ -n ${uid:-} && -S /run/user/$uid/bus ]]; then
+    runuser -u "$TARGET_USER" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      notify-send -a "Remote Access" -i network-vpn \
+      "New connection" "WireGuard handshake from ${peer:-unknown}" >/dev/null 2>&1 || true
+  fi
+fi
+exit 0

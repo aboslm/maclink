@@ -1,0 +1,15 @@
+// Allow @USER@ to start/stop exactly the three units that make up the switch.
+// Nothing else is delegated. Installed by install.sh.
+
+polkit.addRule(function (action, subject) {
+    var allowed = [
+        "wg-quick@wg0.service",
+        "rustdesk.service",
+        "remote-access-ddns.service"
+    ];
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        allowed.indexOf(action.lookup("unit")) >= 0 &&
+        subject.user == "@USER@") {
+        return polkit.Result.YES;
+    }
+});

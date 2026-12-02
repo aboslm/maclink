@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+#
+# remote-access — one switch for the WireGuard tunnel + RustDesk.
+#
+#   remote-access on        bring the tunnel up and start the desktop server
+#   remote-access off       stop everything, close the port
+#   remote-access toggle    flip it
+#   remote-access status    show what is actually running
+#   remote-access peer KEY  set/replace the Mac's WireGuard public key
+#   remote-access ddns      publish the current IPv6 address now
+#
+# Runs as your normal user. Root actions go through polkit (installed by
+# install.sh), so no password prompt and no sudo.
+
+set -uo pipefail
+
+WG_IF=${WG_IF:-wg0}
+WG_PORT=${WG_PORT:-51820}
+WG_UNIT="wg-quick@${WG_IF}.service"
+RD_UNIT=rustdesk.service
+DDNS_UNIT=remote-access-ddns.service
+CONF=/etc/wireguard/${WG_IF}.conf
+MAC_TUNNEL_ADDR=${MAC_TUNNEL_ADDR:-fd42::2}
+PC_TUNNEL_ADDR=${PC_TUNNEL_ADDR:-fd42::1}
+
+info()  { printf '%s\n' "$*"; }
+warn()  { printf 'warning: %s\n' "$*" >&2; }
+fail()  { printf 'error: %s\n' "$*" >&2; }
+
+notify() { # title, body
+  command -v notify-send >/dev/null 2>&1 || return 0
+  notify-send -a "Remote Access" -i network-vpn "$1" "${2:-}" >/dev/null 2>&1 || true
+}
+
+wg_up()   { [[ $(systemctl is-active "$WG_UNIT" 2>/dev/null) == active ]]; }
+rd_svc()  { [[ $(systemctl is-active "$RD_UNIT" 2>/dev/null) == active ]]; }
+rd_proc() { pgrep -x rustdesk >/dev/null 2>&1; }
+
+rd_running() { rd_svc || rd_proc; }
+
+port_listening() { # port, proto(t|u)
+  local flag=-ltn; [[ $2 == u ]] && flag=-lun
+  ss "$flag" 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"
+}
+
+wait_port() { # port, proto, seconds
+  local i
+  for ((i = 0; i < $3 * 2; i++)); do
+    port_listening "$1" "$2" && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+as_root() {
+  if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi
+}
+
+cmd_on() {
+  if wg_up; then
+    info "Tunnel is already up."
+    rd_running || info "RustDesk is not running; starting it."
+  fi
+
+  # Publish the current IPv6 prefix first, so the Mac has something to resolve.
+  systemctl start "$DDNS_UNIT" >/dev/null 2>&1 || warn "DDNS update failed (the tunnel still comes up)"
+
+  if ! wg_up; then
+    if ! systemctl start "$WG_UNIT"; then
+      fail "could not start ${WG_UNIT}"
+      notify "Remote Access: failed" "Could not start the tunnel. See: journalctl -u ${WG_UNIT}"
+      return 1
+    fi
+  fi
+
+  if ! wait_port "$WG_PORT" u 10; then
+    fail "WireGuard says it is up but nothing is listening on ${WG_PORT}/udp"
+    return 1
+  fi
+
+  # RustDesk: the system unit covers unattended access; on Wayland a session
+  # instance does the actual screen capture, so make sure one exists.
+  systemctl start "$RD_UNIT" >/dev/null 2>&1 || true
+  systemctl --user start rustdesk >/dev/null 2>&1 || true
+  if ! rd_running; then
+    if command -v rustdesk >/dev/null 2>&1; then
+      setsid rustdesk >/dev/null 2>&1 &
+    else
+      warn "rustdesk is not installed (install rustdesk-bin from the AUR)"
+    fi
+  fi
+
+  if rd_running && wait_port 21118 t 10; then
+    info "Remote access is ON.  Tunnel ${PC_TUNNEL_ADDR} · UDP ${WG_PORT} · RustDesk ready."
+    notify "Remote Access: ON" "Tunnel up on ${PC_TUNNEL_ADDR}, RustDesk ready."
+  else
+    warn "Tunnel is up, but RustDesk is not listening yet."
+    warn "Open the RustDesk window once and enable 'Enable direct IP access'."
+    notify "Remote Access: tunnel only" "RustDesk is not listening. Check its settings."
+  fi
+  return 0
+}
+
+cmd_off() {
+  systemctl --user stop rustdesk >/dev/null 2>&1 || true
+  systemctl stop "$RD_UNIT" >/dev/null 2>&1 || true
+  pkill -x rustdesk >/dev/null 2>&1 || true
+  systemctl stop "$WG_UNIT" >/dev/null 2>&1 || true
+
+  sleep 0.5
+  if port_listening "$WG_PORT" u; then
+    warn "${WG_PORT}/udp is still open — check: systemctl status ${WG_UNIT}"
+  fi
+  if port_listening 21118 t || port_listening 21116 t; then
+    warn "RustDesk is still listening — check: pgrep -a rustdesk"
+  fi
+
+  info "Remote access is OFF. No tunnel, no listening ports, nothing running."
+  notify "Remote Access: OFF" "Tunnel down. Nothing is reachable."
+  return 0
+}
+
+cmd_status() {
+  local state_v6 ddns_name record
+  printf '%-24s %s\n' "tunnel (${WG_IF})" "$(wg_up && echo up || echo down)"
+  printf '%-24s %s\n' "rustdesk" "$(rd_running && echo running || echo stopped)"
+  printf '%-24s %s\n' "ping ${WG_PORT}/udp" "$(port_listening "$WG_PORT" u && echo listening || echo closed)"
+  printf '%-24s %s\n' "rustdesk 21118/tcp" "$(port_listening 21118 t && echo listening || echo closed)"
+
+  if [[ -e /etc/remote-access/ddns.conf ]]; then
+    if [[ ! -r /etc/remote-access/ddns.conf ]]; then
+      printf '%-24s %s\n' "ddns" "configured (run with sudo to see details)"
+      return 0
+    fi
+    # shellcheck disable=SC1091
+    . /etc/remote-access/ddns.conf 2>/dev/null || true
+    case "${PROVIDER:-}" in
+      duckdns)    ddns_name="${DOMAIN:-?}.duckdns.org" ;;
+      cloudflare|rfc2136) ddns_name="${CF_RECORD:-${RECORD:-?}}" ;;
+      *)          ddns_name="${PROVIDER:-unset}" ;;
+    esac
+    record=$(getent ahostsv6 "$ddns_name" 2>/dev/null | awk 'NR==1{print $1}')
+    state_v6=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p')
+    printf '%-24s %s (%s)\n' "ddns" "$ddns_name" "${PROVIDER:-none}"
+    printf '%-24s %s\n' "  record" "${record:-<unresolved>}"
+    printf '%-24s %s\n' "  current" "${state_v6:-<none>}"
+    [[ -n $record && -n $state_v6 && $record != "$state_v6" ]] &&
+      warn "DNS record does not match the current address (prefix rotated?) — run: remote-access ddns"
+  else
+    printf '%-24s %s\n' "ddns" "not configured"
+  fi
+
+  if wg_up; then
+    printf '\npeers:\n'
+    wg show "$WG_IF" 2>/dev/null || warn "cannot read wg state (need root)"
+  fi
+}
+
+cmd_peer() {
+  local pub=${1:-} rc
+  [[ -n $pub ]] || { fail "usage: remote-access peer <mac-public-key>"; return 1; }
+
+  # The config is 600 root, so do the read + rewrite inside one privileged
+  # shell. Checking it as the normal user always fails and looks like the
+  # file is missing.
+  as_root bash -c '
+    set -euo pipefail
+    conf=$1; pub=$2; addr=$3
+    [[ -f $conf ]] || exit 44
+    tmp=$(mktemp)
+    trap "rm -f $tmp" EXIT
+    awk "/^\[Peer\]/{exit} {print}" "$conf" >"$tmp"
+    grep -q "^\[Interface\]" "$tmp" || exit 45
+    printf "\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/128\n" "$pub" "$addr" >>"$tmp"
+    install -m 600 "$tmp" "$conf"
+  ' _ "$CONF" "$pub" "$MAC_TUNNEL_ADDR"
+  rc=$?
+
+  case $rc in
+    0)  info "Peer set. Apply it with: remote-access off && remote-access on" ;;
+    44) fail "no ${CONF} — the installer did not finish: re-run install.sh --skip-rustdesk" ;;
+    45) fail "${CONF} looks corrupted; re-run the installer" ;;
+    *)  fail "could not update ${CONF}" ;;
+  esac
+  [[ $rc -eq 0 ]]
+}
+
+cmd_ddns() { systemctl start "$DDNS_UNIT" >/dev/null 2>&1 && info "DDNS update requested." || fail "could not start ${DDNS_UNIT}"; }
+
+case "${1:-}" in
+  on)     cmd_on ;;
+  off)    cmd_off ;;
+  toggle) if wg_up; then cmd_off; else cmd_on; fi ;;
+  status) cmd_status ;;
+  peer)   shift; cmd_peer "${1:-}" ;;
+  ddns)   cmd_ddns ;;
+  ""|help|-h|--help)
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *) fail "unknown command: $1 (try: on, off, toggle, status)"; exit 2 ;;
+esac

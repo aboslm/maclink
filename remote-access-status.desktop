@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Access (status)
+Comment=Show what is actually running
+Exec=/usr/local/bin/remote-access status
+Icon=network-vpn
+Terminal=true
+Categories=System;

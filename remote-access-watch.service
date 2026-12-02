@@ -1,0 +1,8 @@
+[Unit]
+Description=Alert when a new WireGuard handshake arrives
+After=wg-quick@wg0.service
+
+[Service]
+Type=oneshot
+Environment=TARGET_USER=@USER@
+ExecStart=/usr/local/bin/remote-access-watch

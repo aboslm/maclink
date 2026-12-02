@@ -1,0 +1,22 @@
+# /etc/remote-access/ddns.conf   — keep mode 600 (it holds a token)
+# Copy to that path, then edit. Only the provider you select is used.
+
+PROVIDER=duckdns          # duckdns | cloudflare | rfc2136
+
+# --- duckdns (free; they see your address and nothing else) ---------------
+# Create a domain at https://www.duckdns.org, then paste the token.
+# DOMAIN is the short name only: "mypc", not "mypc.duckdns.org".
+DOMAIN=mypc
+TOKEN=
+
+# --- cloudflare (your own domain) ----------------------------------------
+# API token needs Zone.DNS:Edit for the zone.
+CF_TOKEN=
+CF_ZONE_ID=
+CF_RECORD=pc.example.com
+
+# --- rfc2136 (your own authoritative DNS, via nsupdate) ------------------
+DNS_SERVER=ns1.example.com
+ZONE=example.com
+RECORD=pc.example.com
+TSIG_KEY=/etc/remote-access/dns.key
