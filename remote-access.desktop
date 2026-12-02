@@ -2,7 +2,7 @@
 Type=Application
 Name=Remote Access
 Comment=Turn the WireGuard tunnel and RustDesk on or off
-Exec=/usr/local/bin/remote-access toggle
+Exec=/usr/local/bin/remote-access-gui
 Icon=network-vpn
 Terminal=false
 Categories=Network;

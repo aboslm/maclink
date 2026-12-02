@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Remote Access — one window, one switch.
+
+A thin GUI over the `remote-access` CLI. It does not duplicate logic: every
+action shells out to the same scripts the terminal uses, so there is exactly
+one implementation of the state machine.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+RA = shutil.which("remote-access") or "/usr/local/bin/remote-access"
+VERIFY = shutil.which("remote-access-verify") or "/usr/local/bin/remote-access-verify"
+WG_IF = os.environ.get("WG_IF", "wg0")
+WG_UNIT = f"wg-quick@{WG_IF}.service"
+PORT = os.environ.get("WG_PORT", "51820")
+DDNS_CONF = "/etc/remote-access/ddns.conf"
+PC_PUB = "/etc/wireguard/pc.pub"
+
+
+def run(args, timeout=30, stdin=None):
+    try:
+        p = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, input=stdin
+        )
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except FileNotFoundError:
+        return 127, f"not found: {args[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+
+
+def wg_active():
+    rc, out = run(["systemctl", "is-active", WG_UNIT], timeout=5)
+    return out.strip() == "active"
+
+
+def rustdesk_up():
+    rc, out = run(["pgrep", "-x", "rustdesk"], timeout=5)
+    if rc == 0:
+        return True
+    rc, out = run(["systemctl", "is-active", "rustdesk.service"], timeout=5)
+    return out.strip() == "active"
+
+
+def listening(port, proto="t"):
+    flag = "-ltn" if proto == "t" else "-lun"
+    rc, out = run(["ss", flag], timeout=5)
+    if rc != 0:
+        return False
+    return bool(re.search(rf"[:.]{port}\s", out))
+
+
+def public_v6():
+    rc, out = run(
+        ["ip", "-6", "route", "get", "2001:4860:4860::8888"], timeout=5
+    )
+    m = re.search(r"src (\S+)", out)
+    return m.group(1) if m else "none"
+
+
+def read_small(path, limit=200):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit).strip()
+    except OSError:
+        return ""
+
+
+def ddns_summary():
+    """Return (provider, name) if the config is readable, else (None, None)."""
+    text = read_small(DDNS_CONF, 4000)
+    if not text:
+        return None, None
+    provider = ""
+    domain = ""
+    record = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("PROVIDER="):
+            provider = line.split("=", 1)[1].strip().strip("'\"")
+        elif line.startswith("DOMAIN="):
+            domain = line.split("=", 1)[1].strip().strip("'\"")
+        elif line.startswith(("CF_RECORD=", "RECORD=")):
+            record = line.split("=", 1)[1].strip().strip("'\"")
+    if provider == "duckdns" and domain:
+        return provider, f"{domain}.duckdns.org"
+    if record:
+        return provider, record
+    return provider or "configured", "unknown"
+
+
+def resolve(name):
+    if not name:
+        return ""
+    rc, out = run(["getent", "ahostsv6", name], timeout=5)
+    return out.split()[0] if rc == 0 and out.split() else ""
+
+
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Remote Access")
+        self.set_border_width(16)
+        self.set_default_size(560, 520)
+        self.set_icon_name("network-vpn")
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(outer)
+
+        # --- status header -------------------------------------------------
+        head = Gtk.Box(spacing=10)
+        self.dot = Gtk.Label(label="\u25cf")
+        self.dot.set_markup('<span size="xx-large" color="#888888">\u25cf</span>')
+        head.pack_start(self.dot, False, False, 0)
+
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.title = Gtk.Label(xalign=0)
+        self.title.set_markup('<span size="x-large" weight="bold">Remote Access</span>')
+        self.subtitle = Gtk.Label(label="OFF", xalign=0)
+        titles.pack_start(self.title, False, False, 0)
+        titles.pack_start(self.subtitle, False, False, 0)
+        head.pack_start(titles, True, True, 0)
+        outer.pack_start(head, False, False, 0)
+
+        # --- big switch ----------------------------------------------------
+        self.toggle = Gtk.Button(label="Turn on")
+        self.toggle.set_size_request(-1, 56)
+        self.toggle.connect("clicked", self.on_toggle)
+        outer.pack_start(self.toggle, False, False, 0)
+
+        # --- facts ---------------------------------------------------------
+        grid = Gtk.Grid(column_spacing=16, row_spacing=6)
+        self.fields = {}
+        rows = [
+            ("tunnel", "Tunnel"),
+            ("addr", "Address"),
+            ("public", "Public IPv6"),
+            ("ddns", "DNS record"),
+            ("desk", "RustDesk"),
+        ]
+        for i, (key, label) in enumerate(rows):
+            lab = Gtk.Label(label=label, xalign=0)
+            lab.get_style_context().add_class("dim-label")
+            val = Gtk.Label(label="\u2014", xalign=0, selectable=True)
+            val.set_line_wrap(True)
+            grid.attach(lab, 0, i, 1, 1)
+            grid.attach(val, 1, i, 1, 1)
+            self.fields[key] = val
+        outer.pack_start(grid, False, False, 0)
+
+        # --- actions -------------------------------------------------------
+        actions = Gtk.Box(spacing=8)
+        self.pair_btn = Gtk.Button(label="Pair a Mac\u2026")
+        self.pair_btn.connect("clicked", self.on_pair)
+        self.ddns_btn = Gtk.Button(label="DNS\u2026")
+        self.ddns_btn.connect("clicked", self.on_ddns)
+        self.verify_btn = Gtk.Button(label="Check")
+        self.verify_btn.connect("clicked", self.on_verify)
+        self.web_btn = Gtk.Button(label="Browser panel")
+        self.web_btn.connect("clicked", self.on_web)
+        for b in (self.pair_btn, self.ddns_btn, self.verify_btn, self.web_btn):
+            actions.pack_start(b, True, True, 0)
+        outer.pack_start(actions, False, False, 0)
+
+        # --- output --------------------------------------------------------
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(160)
+        self.log = Gtk.TextView()
+        self.log.set_editable(False)
+        self.log.set_cursor_visible(False)
+        self.log.set_monospace(True)
+        self.log.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        scroll.add(self.log)
+        outer.pack_start(scroll, True, True, 0)
+
+        self.busy = False
+        self.refresh()
+        GLib.timeout_add(3000, self.refresh)
+
+    # -- helpers ------------------------------------------------------------
+    def write_log(self, text):
+        buf = self.log.get_buffer()
+        buf.set_text(text.strip())
+
+    def set_busy(self, busy, label=None):
+        self.busy = busy
+        for b in (self.toggle, self.pair_btn, self.ddns_btn, self.verify_btn):
+            b.set_sensitive(not busy)
+        if label:
+            self.toggle.set_label(label)
+
+    # -- state --------------------------------------------------------------
+    def refresh(self):
+        if self.busy:
+            return True
+        up = wg_active()
+        desk = rustdesk_up()
+        addr = public_v6()
+        provider, name = ddns_summary()
+        record = resolve(name) if name else ""
+
+        colour = "#2ecc71" if up else "#888888"
+        self.dot.set_markup(f'<span size="xx-large" color="{colour}">\u25cf</span>')
+        self.subtitle.set_markup(
+            f'<span weight="bold" color="{colour}">{"ON" if up else "OFF"}</span>'
+        )
+        self.toggle.set_label("Turn off" if up else "Turn on")
+
+        self.fields["tunnel"].set_text("up" if up else "down")
+        self.fields["addr"].set_text(f"fd42::1  \u00b7  udp {PORT}" if up else "\u2014")
+        self.fields["public"].set_text(addr)
+        if provider:
+            self.fields["ddns"].set_text(f"{name}  \u2192  {record or 'not resolved'}")
+        else:
+            self.fields["ddns"].set_text("not configured")
+        self.fields["desk"].set_text(
+            "running on 21118" if (desk and listening("21118")) else "stopped"
+        )
+        return True
+
+    # -- actions ------------------------------------------------------------
+    def on_toggle(self, _):
+        self.set_busy(True, "Working\u2026")
+        GLib.timeout_add(100, self._toggle_worker)
+
+    def _toggle_worker(self):
+        rc, out = run([RA, "toggle"], timeout=120)
+        GLib.idle_add(self._after_toggle, rc, out)
+        return False
+
+    def _after_toggle(self, rc, out):
+        self.set_busy(False)
+        self.write_log(out or f"exit {rc}")
+        self.refresh()
+        return False
+
+    def web_active(self):
+        rc, out = run(["systemctl", "--user", "is-active", "remote-access-web.service"], 5)
+        return out.strip() == "active"
+
+    def on_web(self, _):
+        if self.web_active():
+            run([RA, "web", "off"], 30)
+            self.write_log("Browser panel off.")
+        else:
+            rc, out = run([RA, "web", "on"], 60)
+            self.write_log(out or f"exit {rc}")
+        self.refresh()
+
+    def on_verify(self, _):
+        self.set_busy(True, "\u2026")
+
+        def worker():
+            rc, out = run(["pkexec", VERIFY], timeout=120)
+            if rc == 126 or rc == 127:
+                rc, out = run([VERIFY], timeout=60)
+                out += "\n\n(firewall checks need root; run `sudo remote-access-verify`)"
+            GLib.idle_add(self._after_verify, out)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_verify(self, out):
+        self.set_busy(False)
+        self.write_log(out)
+        self.refresh()
+        return False
+
+    # -- pairing ------------------------------------------------------------
+    def mac_config(self):
+        provider, name = ddns_summary()
+        endpoint = name if (provider and resolve(name)) else public_v6()
+        pub = read_small(PC_PUB)
+        return (
+            "[Interface]\n"
+            "PrivateKey = <keep the key the Mac app generated>\n"
+            "Address = fd42::2/64\n"
+            "\n"
+            "[Peer]\n"
+            f"PublicKey = {pub}\n"
+            f"Endpoint = [{endpoint}]:{PORT}\n"
+            "AllowedIPs = fd42::1/128\n"
+            "PersistentKeepalive = 25\n"
+        )
+
+    def on_pair(self, _):
+        text = self.mac_config()
+        dlg = Gtk.Dialog(title="Pair a Mac", transient_for=self, modal=True)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.add_button("Copy", Gtk.ResponseType.APPLY)
+        dlg.set_default_size(560, 380)
+
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+
+        intro = Gtk.Label(
+            xalign=0,
+            label=(
+                "On the Mac: WireGuard \u2192 Add Empty Tunnel, then replace "
+                "everything except the PrivateKey line with this:"
+            ),
+        )
+        intro.set_line_wrap(True)
+        box.pack_start(intro, False, False, 0)
+
+        view = Gtk.TextView()
+        view.set_monospace(True)
+        view.set_editable(False)
+        view.get_buffer().set_text(text)
+        sw = Gtk.ScrolledWindow()
+        sw.set_min_content_height(220)
+        sw.add(view)
+        box.pack_start(sw, True, True, 0)
+
+        note = Gtk.Label(
+            xalign=0,
+            label="Then turn the tunnel on and connect RustDesk to fd42::1.",
+        )
+        note.set_line_wrap(True)
+        box.pack_start(note, False, False, 0)
+
+        dlg.show_all()
+        while True:
+            resp = dlg.run()
+            if resp == Gtk.ResponseType.APPLY:
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+                note.set_text("Copied to the clipboard.")
+                continue
+            break
+        dlg.destroy()
+
+    # -- ddns ---------------------------------------------------------------
+    def on_ddns(self, _):
+        dlg = Gtk.Dialog(title="Dynamic DNS", transient_for=self, modal=True)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.OK)
+        dlg.set_default_size(460, 320)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+
+        combo = Gtk.ComboBoxText()
+        for p in ("duckdns", "cloudflare", "rfc2136"):
+            combo.append_text(p)
+        combo.set_active(0)
+        box.pack_start(Gtk.Label(label="Provider", xalign=0), False, False, 0)
+        box.pack_start(combo, False, False, 0)
+
+        entries = {}
+        for key, label in (
+            ("DOMAIN", "DuckDNS subdomain (e.g. mypc)"),
+            ("TOKEN", "DuckDNS token"),
+            ("CF_RECORD", "Cloudflare/own record (pc.example.com)"),
+            ("CF_TOKEN", "Cloudflare API token"),
+        ):
+            box.pack_start(Gtk.Label(label=label, xalign=0), False, False, 0)
+            e = Gtk.Entry()
+            e.set_visibility(key != "TOKEN" and key != "CF_TOKEN")
+            box.pack_start(e, False, False, 0)
+            entries[key] = e
+
+        hint = Gtk.Label(
+            xalign=0,
+            label=(
+                "Saved to /etc/remote-access/ddns.conf (mode 600). "
+                "You will be asked for your password."
+            ),
+        )
+        hint.set_line_wrap(True)
+        box.pack_start(hint, False, False, 0)
+
+        dlg.show_all()
+        resp = dlg.run()
+        if resp == Gtk.ResponseType.OK:
+            provider = combo.get_active_text()
+            lines = [f"PROVIDER={provider}"]
+            for key, entry in entries.items():
+                val = entry.get_text().strip()
+                if val:
+                    lines.append(f"{key}={val}")
+            content = "\n".join(lines) + "\n"
+
+            script = (
+                "install -d -m 755 /etc/remote-access && "
+                "umask 077 && cat > /etc/remote-access/ddns.conf"
+            )
+            rc, out = run(["pkexec", "sh", "-c", script], stdin=content, timeout=60)
+            if rc == 0:
+                run(["systemctl", "start", "remote-access-ddns.service"], timeout=60)
+                self.write_log("DNS settings saved.\n" + out.strip())
+            else:
+                self.write_log(
+                    "Could not save via pkexec (exit "
+                    f"{rc}).\n{out}\n\nWrite it manually:\n" + content
+                )
+            self.refresh()
+        dlg.destroy()
+
+
+def main():
+    app = App()
+    app.connect("destroy", Gtk.main_quit)
+    app.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
