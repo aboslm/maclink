@@ -1,0 +1,17 @@
+[Unit]
+Description=Remote Access tunnel monitor
+After=wg-quick@wg0.service
+Wants=wg-quick@wg0.service
+
+[Service]
+Type=simple
+Environment=TARGET_USER=@USER@
+ExecStart=/usr/local/bin/remote-access-monitor --run
+Restart=on-failure
+RestartSec=10
+
+# root is required for `wg show` and for reading the firewall state
+User=root
+
+[Install]
+WantedBy=multi-user.target

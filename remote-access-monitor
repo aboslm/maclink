@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""remote-access-monitor — explainable monitoring for a single-peer tunnel.
+
+What it can see, and nothing more:
+
+  * WireGuard peer list, endpoints, handshake times and byte counters
+  * established connections to the desktop port and who they come from
+  * listeners in the desktop port range
+  * outbound connections to the vendor rendezvous port
+  * the tunnel config hash and the DNS record
+
+It does not capture packets, does not inspect content (impossible: WireGuard
+is encrypted), and never sends anything off the machine. Every alert is a
+named rule plus the numbers that fired it.
+
+Events are appended as JSON lines to /var/log/remote-access/events.jsonl with
+a sha256 chain, so a deleted or edited line breaks verification:
+
+    remote-access-monitor --verify-log
+
+Usage:
+    remote-access-monitor --run            # foreground loop (systemd uses this)
+    remote-access-monitor --snapshot       # one JSON object, for the GUI/web
+    remote-access-monitor --events [N]     # recent events, human readable
+    remote-access-monitor --verify-log     # recompute the chain
+    remote-access-monitor --self-test      # rules + chain, no privileges
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+WG_IF = os.environ.get("WG_IF", "wg0")
+WG_UNIT = os.environ.get("WG_UNIT") or f"wg-quick@{WG_IF}.service"
+CONF = f"/etc/wireguard/{WG_IF}.conf"
+DDNS_CONF = "/etc/remote-access/ddns.conf"
+LOG_DIR = "/var/log/remote-access"
+LOG_FILE = os.path.join(LOG_DIR, "events.jsonl")
+RUN_FILE = "/run/remote-access/monitor.json"
+BASELINE = "/var/lib/remote-access/monitor-baseline.json"
+DESK_PORTS = range(21115, 21200)
+DESK_LISTEN_PORTS = range(21115, 21200)
+VENDOR_PORT = 21116
+POLL = int(os.environ.get("MONITOR_POLL", "3"))
+CLIENT_ADDR = os.environ.get("WEB_ALLOW", "fd42::2")
+
+# --------------------------------------------------------------------------
+# small helpers
+
+
+def sh(args, timeout=5):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception:
+        return 127, ""
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def save_json(path, obj, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, sort_keys=True)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())
+
+
+# --------------------------------------------------------------------------
+# collectors
+
+
+def tunnel_state():
+    up = sh(["systemctl", "is-active", WG_UNIT])[1].strip() == "active"
+    peers = []
+    if up:
+        rc, out = sh(["wg", "show", WG_IF, "dump"])
+        if rc == 0:
+            lines = [ln for ln in out.splitlines() if ln.strip()]
+            for ln in lines[1:]:
+                f = ln.split("\t")
+                if len(f) < 8:
+                    continue
+                peers.append(
+                    {
+                        "pubkey": f[0],
+                        "endpoint": f[2] or "",
+                        "allowed": f[3],
+                        "handshake": int(f[4] or 0),
+                        "rx": int(f[5] or 0),
+                        "tx": int(f[6] or 0),
+                    }
+                )
+    return {"up": up, "peers": peers}
+
+
+def established_desktop():
+    rc, out = sh(["ss", "-Htn", "state", "established"])
+    sessions = []
+    if rc != 0:
+        return sessions
+    for ln in out.splitlines():
+        f = ln.split()
+        if len(f) < 5:
+            continue
+        local, peer = f[3], f[4]
+        try:
+            lport = int(local.rsplit(":", 1)[1])
+        except ValueError:
+            continue
+        if lport in DESK_PORTS:
+            src = peer.rsplit(":", 1)[0].strip("[]")
+            sessions.append({"local_port": lport, "src": src})
+    return sessions
+
+
+def listeners():
+    rc, out = sh(["ss", "-Hltn"])
+    result = []
+    if rc != 0:
+        return result
+    for ln in out.splitlines():
+        f = ln.split()
+        if len(f) < 4:
+            continue
+        addr = f[3]
+        try:
+            port = int(addr.rsplit(":", 1)[1])
+        except ValueError:
+            continue
+        if port in DESK_LISTEN_PORTS or port == 51820:
+            result.append({"addr": addr, "port": port})
+    return result
+
+
+def vendor_leaks():
+    rc, out = sh(["ss", "-Htn"])
+    leaks = []
+    if rc != 0:
+        return leaks
+    for ln in out.splitlines():
+        f = ln.split()
+        if len(f) < 5:
+            continue
+        peer = f[4]
+        try:
+            port = int(peer.rsplit(":", 1)[1])
+        except ValueError:
+            continue
+        if port == VENDOR_PORT:
+            leaks.append(peer)
+    return leaks
+
+
+def config_hash():
+    try:
+        with open(CONF, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def ddns_name():
+    try:
+        with open(DDNS_CONF, "r", encoding="utf-8") as fh:
+            text = fh.read(8000)
+    except OSError:
+        return ""
+    provider, domain, record = "", "", ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("PROVIDER="):
+            provider = line.split("=", 1)[1].strip().strip("'\"")
+        elif line.startswith("DOMAIN="):
+            domain = line.split("=", 1)[1].strip().strip("'\"")
+        elif line.startswith(("CF_RECORD=", "RECORD=")):
+            record = line.split("=", 1)[1].strip().strip("'\"")
+    if provider == "duckdns" and domain:
+        return f"{domain}.duckdns.org"
+    return record
+
+
+def resolve(name):
+    if not name:
+        return ""
+    try:
+        infos = socket.getaddrinfo(name, None, socket.AF_INET6)
+        return infos[0][4][0] if infos else ""
+    except Exception:
+        return ""
+
+
+def public_v6():
+    rc, out = sh(["ip", "-6", "route", "get", "2001:4860:4860::8888"])
+    m = re.search(r"src (\S+)", out)
+    return m.group(1) if m else ""
+
+
+# --------------------------------------------------------------------------
+# rules
+
+
+def evaluate(state, history, baseline):
+    """Return a list of alerts. Pure-ish: depends only on its arguments."""
+    alerts = []
+
+    def add(rule, sev, msg, evidence=None):
+        alerts.append(
+            {
+                "rule": rule,
+                "sev": sev,
+                "msg": msg,
+                "evidence": evidence or {},
+                "ts": now_iso(),
+            }
+        )
+
+    peers = state["tunnel"]["peers"]
+    up = state["tunnel"]["up"]
+
+    # R01 — a peer we have never seen before
+    known = set(baseline.get("peers", []))
+    for p in peers:
+        if known and p["pubkey"] not in known:
+            add("R01", "critical", "unknown peer learned into the tunnel",
+                {"pubkey": p["pubkey"][:16] + "..."})
+
+    # R02 — more than one peer
+    if len(peers) > 1:
+        add("R02", "warn", "more than one peer configured", {"count": len(peers)})
+
+    # R03 — desktop sessions
+    sessions = state["sessions"]
+    unexpected = [s for s in sessions if s["src"] != CLIENT_ADDR]
+    if unexpected:
+        add("R03", "critical", "desktop connection from an unexpected address",
+            {"sources": sorted({s["src"] for s in unexpected})})
+    if len(sessions) > 1:
+        add("R03b", "warn", "more than one desktop session at once",
+            {"count": len(sessions)})
+
+    # R04 — something else listening in the desktop port range
+    for ln in state["listeners"]:
+        if ln["port"] in DESK_PORT_SET and not state["desk_running"]:
+            add("R04", "warn", "desktop port listening without the desktop app",
+                {"addr": ln["addr"]})
+
+    # R05 — the vendor rendezvous port is being contacted
+    if state["leaks"]:
+        add("R05", "warn", "outbound connection to the vendor rendezvous port",
+            {"peers": state["leaks"][:4]})
+
+    # R06 — handshake flood (probe or brute force attempt)
+    recent = [h for h in history if state["now"] - h <= 60]
+    if len(recent) > 10:
+        add("R06", "warn", "unusual handshake rate", {"in_last_60s": len(recent)})
+
+    # R07 — counters moved while the tunnel is down
+    if not up and baseline.get("last_rx") and state["total_rx"] > baseline["last_rx"]:
+        add("R07", "warn", "tunnel counters advanced while it is down",
+            {"rx": state["total_rx"]})
+
+    # R08 — DNS record no longer matches the address
+    if state["ddns_name"] and state["ddns_record"] and state["public_v6"]:
+        if state["ddns_record"] != state["public_v6"]:
+            add("R08", "warn", "DNS record does not match the current address",
+                {"record": state["ddns_record"], "current": state["public_v6"]})
+
+    # R09 — the tunnel config changed since first run
+    if baseline.get("conf_hash") and state["conf_hash"] != baseline["conf_hash"]:
+        add("R09", "warn", "tunnel configuration changed since baseline",
+            {"was": baseline["conf_hash"][:12], "now": state["conf_hash"][:12]})
+
+    return alerts
+
+
+DESK_PORT_SET = set(DESK_LISTEN_PORTS)
+
+# --------------------------------------------------------------------------
+# hash-chained event log
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def append_event(event):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    prev = "0" * 64
+    n = 0
+    try:
+        with open(LOG_FILE, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4096))
+            tail = fh.read().decode("utf-8", "replace").splitlines()
+        if tail:
+            last = json.loads(tail[-1])
+            prev, n = last["hash"], last["n"]
+    except Exception:
+        pass
+    event = dict(event)
+    event["n"] = n + 1
+    event["prev"] = prev
+    body = canonical({k: v for k, v in event.items() if k != "hash"})
+    event["hash"] = hashlib.sha256((prev + body).encode()).hexdigest()
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write(canonical(event) + "\n")
+    return event
+
+
+def verify_log():
+    prev = "0" * 64
+    n = 0
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return True, 0, "no log yet"
+    for idx, line in enumerate(lines, 1):
+        try:
+            ev = json.loads(line)
+        except Exception:
+            return False, idx, "not valid JSON"
+        body = canonical({k: v for k, v in ev.items() if k != "hash"})
+        want = hashlib.sha256((ev.get("prev", "") + body).encode()).hexdigest()
+        if ev.get("prev") != prev or ev.get("hash") != want or ev.get("n") != n + 1:
+            return False, idx, "chain broken"
+        prev, n = ev["hash"], ev["n"]
+    return True, n, "ok"
+
+
+# --------------------------------------------------------------------------
+# notifications (rate limited per rule)
+
+
+def notify(text):
+    user = os.environ.get("TARGET_USER", "")
+    if not user:
+        return
+    try:
+        uid = int(sh(["id", "-u", user])[1].strip())
+    except Exception:
+        return
+    bus = f"unix:path=/run/user/{uid}/bus"
+    if not os.path.exists(f"/run/user/{uid}/bus"):
+        return
+    subprocess.run(
+        ["runuser", "-u", user, "--", "env", f"DBUS_SESSION_BUS_ADDRESS={bus}",
+         "notify-send", "-a", "Remote Access", "-u", "critical",
+         "-i", "dialog-warning", "Tunnel monitor", text],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+    )
+
+
+# --------------------------------------------------------------------------
+# main loop
+
+
+def build_state(prev_sample, baseline):
+    tun = tunnel_state()
+    sessions = established_desktop()
+    ls = listeners()
+    leaks = vendor_leaks()
+    name = ddns_name()
+    state = {
+        "ts": now_iso(),
+        "now": time.time(),
+        "tunnel": tun,
+        "sessions": sessions,
+        "listeners": ls,
+        "leaks": leaks,
+        "desk_running": sh(["pgrep", "-x", "rustdesk"])[0] == 0,
+        "conf_hash": config_hash(),
+        "ddns_name": name,
+        "ddns_record": resolve(name),
+        "public_v6": public_v6(),
+        "total_rx": sum(p["rx"] for p in tun["peers"]),
+        "total_tx": sum(p["tx"] for p in tun["peers"]),
+    }
+    rx_bps = tx_bps = 0.0
+    if prev_sample:
+        dt = max(state["now"] - prev_sample["now"], 0.001)
+        rx_bps = max(state["total_rx"] - prev_sample["total_rx"], 0) / dt
+        tx_bps = max(state["total_tx"] - prev_sample["total_tx"], 0) / dt
+    state["rates"] = {"rx_bps": round(rx_bps, 1), "tx_bps": round(tx_bps, 1)}
+    return state
+
+
+def run_loop():
+    baseline = load_json(BASELINE, {})
+    if not baseline:
+        baseline = {"peers": [], "conf_hash": "", "last_rx": 0}
+    prev = None
+    history = []
+    last_notify = {}
+    while True:
+        try:
+            state = build_state(prev, baseline)
+            if not baseline["peers"]:
+                baseline["peers"] = [p["pubkey"] for p in state["tunnel"]["peers"]]
+            if not baseline["conf_hash"]:
+                baseline["conf_hash"] = state["conf_hash"]
+            baseline["last_rx"] = state["total_rx"]
+            save_json(BASELINE, baseline, 0o600)
+
+            handshakes = [p["handshake"] for p in state["tunnel"]["peers"] if p["handshake"]]
+            history = [h for h in history if state["now"] - h <= 300]
+            history.extend(handshakes)
+
+            alerts = evaluate(state, history, baseline)
+            state["alerts"] = alerts
+            save_json(RUN_FILE, state, 0o644)
+
+            for a in alerts:
+                append_event(a)
+                key = a["rule"]
+                if state["now"] - last_notify.get(key, 0) > 300:
+                    last_notify[key] = state["now"]
+                    notify(f"{a['msg']} ({a['rule']})")
+
+            prev = state
+        except Exception as exc:  # keep the loop alive
+            sys.stderr.write(f"monitor error: {exc}\n")
+        time.sleep(POLL)
+
+
+# --------------------------------------------------------------------------
+# CLI
+
+
+def print_snapshot():
+    data = load_json(RUN_FILE, {})
+    if not data:
+        data = {"error": "monitor not running", "ts": now_iso()}
+    print(json.dumps(data, indent=2, sort_keys=True))
+
+
+def print_events(n):
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()[-n:]
+    except OSError:
+        print("no events yet")
+        return
+    for line in lines:
+        ev = json.loads(line)
+        print(f"{ev['ts']}  {ev['sev']:<8} {ev['rule']:<5} {ev['msg']}")
+
+
+def self_test():
+    """Exercise the rules and the hash chain without touching the system."""
+    global LOG_DIR, LOG_FILE
+    fake = {
+        "now": 1000.0,
+        "tunnel": {"up": True, "peers": [
+            {"pubkey": "A" * 43 + "=", "endpoint": "[fd42::2]:51820",
+             "handshake": 990, "rx": 10, "tx": 20}]},
+        "sessions": [{"local_port": 21118, "src": "fd42::2"}],
+        "listeners": [{"addr": "*:21118", "port": 21118}],
+        "leaks": [],
+        "desk_running": True,
+        "conf_hash": "h1",
+        "ddns_name": "",
+        "ddns_record": "",
+        "public_v6": "",
+        "total_rx": 10,
+        "total_tx": 20,
+        "rates": {"rx_bps": 0, "tx_bps": 0},
+    }
+    baseline = {"peers": ["A" * 43 + "="], "conf_hash": "h1", "last_rx": 10}
+    assert evaluate(fake, [], baseline) == [], "clean state raised an alert"
+
+    bad = json.loads(json.dumps(fake))
+    bad["sessions"].append({"local_port": 21118, "src": "fd42::9"})
+    bad["leaks"] = ["1.2.3.4:21116"]
+    bad["tunnel"]["peers"].append(
+        {"pubkey": "B" * 43 + "=", "endpoint": "", "handshake": 0, "rx": 0, "tx": 0})
+    rules = {a["rule"] for a in evaluate(bad, [], baseline)}
+    assert "R01" in rules and "R03" in rules and "R05" in rules, rules
+
+    # chain
+    old_dir, old_file = LOG_DIR, LOG_FILE
+    LOG_DIR = "/tmp/remote-access-selftest"
+    LOG_FILE = LOG_DIR + "/events.jsonl"
+    try:
+        if os.path.isdir(LOG_DIR):
+            shutil.rmtree(LOG_DIR)
+        for i in range(5):
+            append_event({"rule": "T", "sev": "info", "msg": f"e{i}", "evidence": {}})
+        ok, count, why = verify_log()
+        assert ok and count == 5, (ok, count, why)
+        with open(LOG_FILE, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        lines[2] = lines[2].replace("e2", "tampered")
+        with open(LOG_FILE, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        ok, count, why = verify_log()
+        assert not ok, "tampering was not detected"
+    finally:
+        shutil.rmtree(LOG_DIR, ignore_errors=True)
+        LOG_DIR, LOG_FILE = old_dir, old_file
+
+    print("self-test: rules ok, hash chain ok, tamper detection ok")
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--run", action="store_true")
+    ap.add_argument("--snapshot", action="store_true")
+    ap.add_argument("--events", nargs="?", type=int, const=20)
+    ap.add_argument("--verify-log", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+
+    if args.self_test:
+        self_test()
+        return 0
+    if args.verify_log:
+        ok, count, why = verify_log()
+        print(("ok" if ok else "BROKEN") + f": {count} events, {why}")
+        return 0 if ok else 1
+    if args.snapshot:
+        print_snapshot()
+        return 0
+    if args.events is not None:
+        print_events(args.events)
+        return 0
+    run_loop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
