@@ -1,5 +1,7 @@
 # Remote Access
 
+[![ci](https://github.com/OWNER/maclink/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/maclink/actions/workflows/ci.yml)
+
 Switch on your PC from the Mac, over a WireGuard tunnel that exists only
 while you're using it.
 
@@ -135,7 +137,7 @@ nothing.
 |---|---|
 | Internet scanners | Yes — no listener, nothing answers probes |
 | ISP / relay operator seeing your screen | Yes — direct, end-to-end encrypted |
-| Someone else on your tailnet | Yes — RustDesk only accepts `fd42::2` |
+| Someone else with a tunnel key | Yes — RustDesk only accepts `fd42::2` |
 | Tampered AUR binary | **Yes** — default path compiles the pinned upstream tag |
 | Your Mac being compromised | **No** — it holds the key |
 | Someone physically at the PC | **No** |
@@ -157,12 +159,35 @@ and shown by `remote-access-verify`.
 For the stronger option, swap RustDesk for KDE's `krdp` (smaller surface, can
 unlock the lock screen) at the cost of a closed-source RDP client on the Mac.
 
+## Documentation
+
+- [`docs/design.md`](docs/design.md) — architecture, decisions, rejected
+  alternatives, consequences. Start here.
+- [`docs/failure-modes.md`](docs/failure-modes.md) — the nine ways this breaks,
+  how to detect each, and what remains after the fix.
+- [`docs/demo.md`](docs/demo.md) — 90-second demo shot list.
+- [`SECURITY.md`](SECURITY.md) — threat model and disclosure policy.
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed, including the bugs found
+  during development.
+
+## Testing
+
+Unprivileged and dependency-free:
+
+```bash
+./tests/run.sh
+```
+
+Covers argument handling, failure paths, the verifier, and static hygiene
+(no personal paths or addresses in tracked files). CI runs the same suite plus
+`shellcheck -S warning`.
+
 ## Traps
 
 - **LUKS.** A reboot means a passphrase prompt on the physical console. If
   nobody is home, you're locked out. Don't reboot while travelling.
-- **Suspend.** Set KDE to never sleep on AC, or the tunnel has nothing to talk
-  to.
+- **Suspend.** `install.sh` masks suspend/hibernate by default; pass
+  `--allow-sleep` if you want them back.
 - **Wayland screen capture.** RustDesk captures through the desktop portal.
   If the screen comes up black, use `rustdesk-kde-wayland-bin` from the AUR.
 - **Lock screen.** A locked Wayland session blocks capture. Either disable

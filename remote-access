@@ -14,6 +14,8 @@
 
 set -uo pipefail
 
+VERSION=0.1.0
+
 WG_IF=${WG_IF:-wg0}
 WG_PORT=${WG_PORT:-51820}
 WG_UNIT="wg-quick@${WG_IF}.service"
@@ -163,6 +165,7 @@ cmd_peer() {
   # The config is 600 root, so do the read + rewrite inside one privileged
   # shell. Checking it as the normal user always fails and looks like the
   # file is missing.
+  # shellcheck disable=SC2016  # single quotes are intentional: inner shell expands
   as_root bash -c '
     set -euo pipefail
     conf=$1; pub=$2; addr=$3
@@ -194,6 +197,7 @@ case "${1:-}" in
   status) cmd_status ;;
   peer)   shift; cmd_peer "${1:-}" ;;
   ddns)   cmd_ddns ;;
+  version|--version) printf 'remote-access %s\n' "$VERSION" ;;
   ""|help|-h|--help)
     sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
     ;;
