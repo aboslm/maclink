@@ -1,0 +1,11 @@
+[Unit]
+Description=Remote Access web panel (reachable only over the tunnel)
+After=wg-quick@wg0.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/remote-access-web
+Restart=no
+
+[Install]
+WantedBy=default.target

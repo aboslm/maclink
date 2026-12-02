@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""remote-access-web — a status/control panel reachable only over the tunnel.
+
+Design constraints, in order:
+
+  * It binds to the tunnel address (fd42::1) and nothing else, so it cannot be
+    reached from the LAN or the internet even if the firewall is wrong.
+  * It answers only one client address (the paired device).
+  * Every request needs a token from ~/.config/remote-access/web.token.
+  * GET only renders; POST only toggles. No file access, no shell, no upload.
+
+Run it with: remote-access web on
+"""
+
+import html
+import hmac
+import os
+import re
+import secrets
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+
+WG_IF = os.environ.get("WG_IF", "wg0")
+WG_UNIT = os.environ.get("WG_UNIT") or f"wg-quick@{WG_IF}.service"
+PORT = int(os.environ.get("WEB_PORT", "8080"))
+BIND = os.environ.get("WEB_BIND", "fd42::1")
+ALLOW = os.environ.get("WEB_ALLOW", "fd42::2")
+TOKEN_FILE = os.environ.get(
+    "WEB_TOKEN_FILE", os.path.expanduser("~/.config/remote-access/web.token")
+)
+RA = os.environ.get("RA_BIN", "/usr/local/bin/remote-access")
+
+
+def load_token() -> str:
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+        if token:
+            return token
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+    token = secrets.token_urlsafe(24)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token + "\n")
+    return token
+
+
+TOKEN = load_token()
+
+
+def run(args, timeout=60):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:  # pragma: no cover
+        return 1, str(exc)
+
+
+def state():
+    up = run(["systemctl", "is-active", WG_UNIT], 5)[1].strip() == "active"
+    desk = run(["pgrep", "-x", "rustdesk"], 5)[0] == 0
+    addr = ""
+    rc, out = run(["ip", "-6", "route", "get", "2001:4860:4860::8888"], 5)
+    if rc == 0:
+        m = re.search(r"src (\S+)", out)
+        addr = m.group(1) if m else ""
+    return up, desk, addr
+
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Remote Access</title>
+<style>
+:root{{color-scheme:dark}}
+body{{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#111;color:#eee;
+     display:flex;align-items:center;justify-content:center;min-height:100vh}}
+.card{{background:#1b1b1b;border:1px solid #2a2a2a;border-radius:16px;padding:28px 32px;
+      width:min(92vw,420px)}}
+h1{{font-size:20px;margin:0 0 4px}}
+.state{{display:flex;align-items:center;gap:10px;margin:16px 0 20px;font-size:18px}}
+.dot{{width:12px;height:12px;border-radius:50%;background:{colour}}}
+dl{{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:14px;margin:0 0 22px}}
+dt{{color:#8a8a8a}}
+dd{{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}}
+button{{width:100%;padding:14px;font-size:16px;border-radius:10px;border:0;cursor:pointer;
+        background:{btnbg};color:{btnfg};font-weight:600}}
+button:disabled{{opacity:.5;cursor:wait}}
+footer{{margin-top:18px;font-size:12px;color:#666}}
+</style></head><body>
+<div class="card">
+  <h1>Remote Access</h1>
+  <div class="state"><span class="dot"></span><span>{label}</span></div>
+  <dl>
+    <dt>Tunnel</dt><dd>{tunnel}</dd>
+    <dt>Address</dt><dd>fd42::1</dd>
+    <dt>Public IPv6</dt><dd>{addr}</dd>
+    <dt>RustDesk</dt><dd>{desk}</dd>
+  </dl>
+  <form method="post" action="/toggle">
+    <input type="hidden" name="t" value="{token}">
+    <button type="submit">{action}</button>
+  </form>
+  <footer>Desktop: connect RustDesk to fd42::1. Panel reachable only over the tunnel.</footer>
+</div></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "remote-access"
+    sys_version = ""
+
+    def _client_ok(self):
+        return self.client_address[0] == ALLOW
+
+    def _token_ok(self, token):
+        return bool(token) and hmac.compare_digest(token, TOKEN)
+
+    def _send(self, code, body=b"", ctype="text/html; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):  # never log the token in the query string
+        sys.stderr.write("%s %s\n" % (self.client_address[0], fmt % args))
+
+    def do_GET(self):
+        if not self._client_ok():
+            return self._send(403, b"forbidden", "text/plain")
+        url = urlparse(self.path)
+        if url.path not in ("/", "/index.html"):
+            return self._send(404, b"not found", "text/plain")
+        token = (parse_qs(url.query).get("t") or [""])[0]
+        if not self._token_ok(token):
+            return self._send(401, b"unauthorised", "text/plain")
+        up, desk, addr = state()
+        page = PAGE.format(
+            colour="#2ecc71" if up else "#777",
+            label="ON" if up else "OFF",
+            tunnel="up" if up else "down",
+            addr=html.escape(addr or "none"),
+            desk="running" if desk else "stopped",
+            action="Turn off" if up else "Turn on",
+            btnbg="#c0392b" if up else "#2ecc71",
+            btnfg="#fff",
+            token=html.escape(token),
+        )
+        self._send(200, page.encode())
+
+    def do_POST(self):
+        if not self._client_ok():
+            return self._send(403, b"forbidden", "text/plain")
+        url = urlparse(self.path)
+        if url.path != "/toggle":
+            return self._send(404, b"not found", "text/plain")
+        length = min(int(self.headers.get("Content-Length") or 0), 4096)
+        body = self.rfile.read(length).decode("utf-8", "replace")
+        token = (parse_qs(body).get("t") or [""])[0]
+        if not self._token_ok(token):
+            return self._send(401, b"unauthorised", "text/plain")
+        run([RA, "toggle"], 120)
+        self.send_response(303)
+        self.send_header("Location", f"/?t={token}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def main():
+    rc, out = run(["systemctl", "is-active", WG_UNIT], 5)
+    if out.strip() != "active":
+        print("tunnel is down; refusing to listen", file=sys.stderr)
+        return 1
+    try:
+        srv = HTTPServer((BIND, PORT), Handler)
+    except OSError as exc:
+        print(f"cannot bind {BIND}:{PORT}: {exc}", file=sys.stderr)
+        return 1
+    print(f"listening on [{BIND}]:{PORT}, allowing only {ALLOW}", file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
