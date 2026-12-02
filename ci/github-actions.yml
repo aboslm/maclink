@@ -1,0 +1,36 @@
+# GitHub only accepts writes to .github/workflows/ from a token with the `workflow`
+# scope. This file is kept here so the pipeline can be enabled by copying it to
+# .github/workflows/ci.yml (web UI or a workflow-scoped token).
+
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+      - name: Lint
+        run: |
+          shellcheck -S warning \
+            install.sh remote-access ddns-update remote-access-watch \
+            remote-access-health verify.sh uninstall.sh tests/run.sh
+      - name: Python syntax
+        run: python3 -m py_compile app/remote-access-gui remote-access-web remote-access-monitor
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        run: bash tests/run.sh

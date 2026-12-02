@@ -31,8 +31,10 @@ The only placeholders in the repository, all of them examples:
 | `pc.example.com` | `ddns.conf.example` | your own DNS record |
 | `2001:db8::1` | docs | the documentation prefix, never a real address |
 
-CI runs `shellcheck` and the test suite on every push
-(`.github/workflows/ci.yml`).
+The GitHub Actions pipeline is in `ci/github-actions.yml`. GitHub requires a
+token with the `workflow` scope to write into `.github/workflows/`, so enable
+it by copying the file there from the web UI (Content tab → Add file), or by
+re-adding it with such a token.
 
 ## Requirements
 
